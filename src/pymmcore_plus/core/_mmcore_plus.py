@@ -7,7 +7,7 @@ import time
 import warnings
 import weakref
 from collections import defaultdict, deque
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from re import Pattern
@@ -804,8 +804,18 @@ class CMMCorePlus(pymmcore.CMMCore):
         called whenever `CMMCore.setConfig` has been called. We override here to emit
         a `configSet` event whenever `setConfig` is called.
         See <https://github.com/micro-manager/mmCoreAndDevices/issues/25> for details.
+        Like `setProperty`, it also always emits `events.propertyChanged` for each
+        property the preset changes.
         """
-        super().setConfig(groupName, configName)
+        props: defaultdict[str, list[str]] = defaultdict(list)
+        for device, prop, _ in self.getConfigData(groupName, configName):
+            props[device].append(prop)
+        with ExitStack() as stack:
+            for device, dev_props in props.items():
+                stack.enter_context(
+                    self._property_change_emission_ensured(device, dev_props)
+                )
+            super().setConfig(groupName, configName)
         self.events.configSet.emit(groupName, configName)
         self._last_config = (groupName, configName)
 

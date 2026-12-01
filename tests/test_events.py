@@ -195,6 +195,21 @@ def test_set_statedevice_property_emits_events(core: CMMCorePlus) -> None:
     assert core.getProperty("Dichroic", Keyword.State.value) == "1"
 
 
+def test_set_config_emits_property_events(core: CMMCorePlus) -> None:
+    """Every property a preset changes is reported, even if the adapter is silent."""
+    core.setConfig("Channel", "DAPI")
+    mock = Mock()
+    core.events.propertyChanged.connect(mock)
+    core.setConfig("Channel", "FITC")
+    for device, label, state in [
+        ("Dichroic", "Q505LP", "1"),
+        ("Emission", "Chroma-HQ535", "2"),
+        ("Excitation", "Chroma-HQ480", "1"),
+    ]:
+        mock.assert_any_call(device, Keyword.State.value, state)
+        mock.assert_any_call(device, Keyword.Label.value, label)
+
+
 def test_device_property_events(core: CMMCorePlus, anybot: Any) -> None:
     mock1 = Mock()
     mock2 = Mock()
