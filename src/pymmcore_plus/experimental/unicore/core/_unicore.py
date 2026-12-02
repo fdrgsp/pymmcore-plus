@@ -7,6 +7,7 @@ import weakref
 from collections.abc import Callable, Iterator, MutableMapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime
+from functools import partial
 from itertools import count
 from pathlib import Path
 from time import perf_counter_ns
@@ -24,6 +25,7 @@ from psygnal import SignalGroup
 from typing_extensions import deprecated
 
 import pymmcore_plus._pymmcore as pymmcore
+from pymmcore_plus._logger import logger
 from pymmcore_plus.core import CMMCorePlus, DeviceType, FocusDirection, Keyword
 from pymmcore_plus.core import Keyword as KW
 from pymmcore_plus.core._config import Configuration
@@ -153,6 +155,9 @@ class UniMMCore(CMMCorePlus):
         self._stop_event: threading.Event = threading.Event()
         self._acquisition_thread: AcquisitionThread | None = None  # TODO: implement
         self._seq_buffer = SequenceBuffer(size_mb=_DEFAULT_BUFFER_SIZE_MB)
+        # the auto shutter open for the running sequence, and that sequence's handle
+        self._seq_shutter: tuple[str, threading.Event] | None = None
+        self._seq_shutter_lock = threading.RLock()
         # Storage for Python device settings in config groups.
         # Groups and presets are ALWAYS also created in C++ (via super() calls).
         # This dict only stores (device, property) -> value for Python devices.
@@ -447,6 +452,8 @@ class UniMMCore(CMMCorePlus):
         if label not in self._pydevices:  # pragma: no cover
             return super().unloadDevice(label)
         self._cleanup_sequence_state(label)
+        if self._seq_shutter is not None and self._seq_shutter[0] == label:
+            self._close_sequence_shutter()
         try:
             self._pydevices.unload(label)
         finally:
@@ -455,6 +462,7 @@ class UniMMCore(CMMCorePlus):
     def _reset_python(self) -> None:
         self._cleanup_sequence_state()
         try:
+            self._close_sequence_shutter()
             self._pydevices.unload_all()
         finally:
             self._pycore.reset_current()
@@ -1269,14 +1277,99 @@ class UniMMCore(CMMCorePlus):
         """
         return self._pycore.current(KW.CoreCamera) or super().getCameraDevice()
 
+    # ------------------------------------------------------------- auto shutter
+
+    def _auto_shutter(self, cam: CameraDevice | None) -> str:
+        """Return the shutter to open and close around an exposure of `cam`, or "".
+
+        If the camera (None) and the shutter are both C++, MMCore does it itself.
+        """
+        if cam is None:
+            label = self._pycore.current(KW.CoreShutter) or ""
+        else:
+            label = self.getShutterDevice()
+        return label if label and self.getAutoShutter() else ""
+
+    @contextmanager
+    def _snap_shutter(self, cam: CameraDevice | None) -> Iterator[None]:
+        """Keep the auto shutter open, waiting for it as MMCore's snap does."""
+        if not (label := self._auto_shutter(cam)):
+            yield
+            return
+        try:
+            self._do_shutter_open(label, True)
+            self.waitForDevice(label)
+            yield
+        finally:
+            self._do_shutter_open(label, False)
+            self.waitForDevice(label)
+
+    @contextmanager
+    def _sequence_shutter(
+        self, cam: CameraDevice | None
+    ) -> Iterator[threading.Event | None]:
+        """Open the auto shutter to start a sequence, closing it if that fails.
+
+        Yields the handle that `_close_sequence_shutter` takes, None if there is
+        nothing to close.
+        """
+        label = self._auto_shutter(cam)
+        # MMCore refuses a second sequence: leave the shutter to the running one
+        if not label or (cam is None and super().isSequenceRunning()):
+            yield None
+            return
+        handle = threading.Event()
+        try:
+            with self._seq_shutter_lock:
+                self._seq_shutter = (label, handle)
+                self._do_shutter_open(label, True)
+            self.waitForDevice(label)
+            yield handle
+        except BaseException:
+            self._close_sequence_shutter(handle)
+            raise
+
+    def _close_sequence_shutter(self, handle: threading.Event | None = None) -> None:
+        """Close the shutter opened for a sequence, if it still is the current one.
+
+        Like MMCore, don't wait for it, leave it open if the auto shutter was turned
+        off in the meantime, and don't fail the caller's stop or unload.
+        """
+        with self._seq_shutter_lock:
+            if self._seq_shutter is None:
+                return
+            label, current = self._seq_shutter
+            if handle is not None and handle is not current:
+                return
+            self._seq_shutter = None
+            current.set()
+            if self.getAutoShutter():
+                try:
+                    self._do_shutter_open(label, False)
+                except Exception:
+                    logger.exception("Failed to close shutter %r", label)
+
+    def _close_shutter_after(self, cameraLabel: str, handle: threading.Event) -> None:
+        """Close the shutter once the C++ camera finishes its sequence."""
+        with suppress(RuntimeError):  # the camera was unloaded
+            while pymmcore.CMMCore.isSequenceRunning(self, cameraLabel):
+                if handle.wait(0.01):
+                    return
+        self._close_sequence_shutter(handle)
+
     # --------------------------------------------------------------------- snap
 
     _current_image_buffer: np.ndarray | None = None
 
     def _do_snap_image(self) -> None:
-        if (cam := self._py_camera()) is None:
-            return pymmcore.CMMCore.snapImage(self)
+        cam = self._py_camera()
+        with self._snap_shutter(cam):
+            if cam is None:
+                pymmcore.CMMCore.snapImage(self)
+            else:
+                self._snap_py_camera(cam)
 
+    def _snap_py_camera(self, cam: CameraDevice) -> None:
         buf = None
 
         def _get_buffer(shape: Sequence[int], dtype: DTypeLike) -> np.ndarray:
@@ -1323,7 +1416,11 @@ class UniMMCore(CMMCorePlus):
     # ---------------------------------------------------------------- sequence common
 
     def _start_sequence(
-        self, cam: CameraDevice, n_images: int | None, stop_on_overflow: bool
+        self,
+        cam: CameraDevice,
+        n_images: int | None,
+        stop_on_overflow: bool,
+        shutter: threading.Event | None,
     ) -> None:
         """Initialise _seq state and call cam.start_sequence."""
         shape, dtype = cam.shape(), np.dtype(cam.dtype())
@@ -1381,6 +1478,9 @@ class UniMMCore(CMMCorePlus):
 
         # Create the Acquisition Thread ---------
 
+        on_finish = None
+        if shutter is not None:
+            on_finish = partial(self._close_sequence_shutter, shutter)
         self._acquisition_thread = AcquisitionThread(
             image_generator=cam.start_sequence(
                 n_images, get_buffer_with_overflow_handling
@@ -1388,6 +1488,7 @@ class UniMMCore(CMMCorePlus):
             finalize=finalize_with_metadata,
             label=camera_label,
             stop_event=self._stop_event,
+            on_finish=on_finish,
         )
 
         # Zoom zoom ---------
@@ -1409,28 +1510,43 @@ class UniMMCore(CMMCorePlus):
     def _do_start_sequence_acquisition(
         self, cameraLabel: str, numImages: int, intervalMs: float, stopOnOverflow: bool
     ) -> None:
-        if (cam := self._py_camera(cameraLabel)) is None:  # pragma: no cover
-            return pymmcore.CMMCore.startSequenceAcquisition(
+        cam = self._py_camera(cameraLabel)
+        with self._sequence_shutter(cam) as shutter:
+            if cam is not None:
+                with cam:
+                    self._start_sequence(cam, numImages, stopOnOverflow, shutter)
+                return
+            pymmcore.CMMCore.startSequenceAcquisition(
                 self, cameraLabel, numImages, intervalMs, stopOnOverflow
             )
-        with cam:
-            self._start_sequence(cam, numImages, stopOnOverflow)
+            if shutter is not None:
+                threading.Thread(
+                    target=self._close_shutter_after,
+                    args=(cameraLabel, shutter),
+                    daemon=True,
+                ).start()
 
     # ------------------------------------------------- continuous acquisition
 
     # startContinuousSequenceAcquisition
     def _do_start_continuous_sequence_acquisition(self, intervalMs: float = 0) -> None:
-        if (cam := self._py_camera()) is None:  # pragma: no cover
-            return pymmcore.CMMCore.startContinuousSequenceAcquisition(self, intervalMs)
-        with cam:
-            self._start_sequence(cam, None, False)
+        cam = self._py_camera()
+        with self._sequence_shutter(cam) as shutter:
+            if cam is None:
+                pymmcore.CMMCore.startContinuousSequenceAcquisition(self, intervalMs)
+            else:
+                with cam:
+                    self._start_sequence(cam, None, False, shutter)
 
     # ---------------------------------------------------------------- stopSequence
 
     def _do_stop_sequence_acquisition(self, cameraLabel: str) -> None:
-        if self._py_camera(cameraLabel) is None:  # pragma: no cover
-            pymmcore.CMMCore.stopSequenceAcquisition(self, cameraLabel)
-        self._stop_acquisition_thread()
+        try:
+            if self._py_camera(cameraLabel) is None:  # pragma: no cover
+                pymmcore.CMMCore.stopSequenceAcquisition(self, cameraLabel)
+            self._stop_acquisition_thread()
+        finally:
+            self._close_sequence_shutter()
 
     # ------------------------------------------------------------------ queries
     @overload
@@ -2248,6 +2364,7 @@ class UniMMCore(CMMCorePlus):
 
         with shutter:
             shutter.set_open(state)
+        self.events.shutterOpenChanged.emit(shutterLabel, state)
 
     # ########################################################################
     # -------------------- Configuration Group Methods -----------------------
@@ -2771,12 +2888,14 @@ class AcquisitionThread(threading.Thread):
         finalize: Callable[[Mapping], None],
         label: str,
         stop_event: threading.Event,
+        on_finish: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(daemon=True)
         self.image_iterator = image_generator
         self.finalize = finalize
         self.label = label
         self.stop_event = stop_event
+        self.on_finish = on_finish
 
     def run(self) -> None:
         """Run the sequence and handle the generator pattern."""
@@ -2795,6 +2914,9 @@ class AcquisitionThread(threading.Thread):
             raise RuntimeError(
                 f"Error in device {self.label!r} during sequence acquisition: {e}"
             ) from e
+        finally:
+            if self.on_finish is not None:
+                self.on_finish()
 
 
 # --------- helpers -------------------------------------------------------
