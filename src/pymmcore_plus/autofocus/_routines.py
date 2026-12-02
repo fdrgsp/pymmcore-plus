@@ -62,7 +62,8 @@ def _snap(core: CMMCorePlus, show_images: bool = False) -> NDArray:
     if show_images:
         core.snapImage()
     else:
-        core._do_snap_image()  # also snaps a Python camera (UniMMCore)
+        # unlike the base class's snapImage, also snaps a Python camera (UniMMCore)
+        core._do_snap_image()  # noqa: SLF001
     return _to_2d(core.getImage())
 
 
