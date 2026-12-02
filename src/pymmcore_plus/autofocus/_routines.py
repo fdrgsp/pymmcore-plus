@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pymmcore_plus._pymmcore as pymmcore
 from pymmcore_plus._logger import logger
 
 from ._capture import capture_state
@@ -57,13 +56,13 @@ def _snap(core: CMMCorePlus, show_images: bool = False) -> NDArray:
     """Acquire one image, optionally without announcing it to the rest of the app.
 
     Autofocus images are diagnostic: they are scored and discarded, never saved. By
-    default they are acquired through the base class, so a live preview does not
-    flicker through them and no handler mistakes them for acquisition data.
+    default they skip `CMMCorePlus.snapImage` and its events, so a live preview does
+    not flicker through them and no handler mistakes them for acquisition data.
     """
     if show_images:
         core.snapImage()
     else:
-        pymmcore.CMMCore.snapImage(core)
+        core._do_snap_image()  # also snaps a Python camera (UniMMCore)
     return _to_2d(core.getImage())
 
 

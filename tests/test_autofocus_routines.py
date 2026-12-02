@@ -18,7 +18,8 @@ from pymmcore_plus.autofocus import (
     run_software_autofocus,
     settings_model,
 )
-from pymmcore_plus.autofocus._routines import _scan_pass
+from pymmcore_plus.autofocus._routines import _scan_pass, _snap
+from pymmcore_plus.experimental.unicore import SimpleCameraDevice, UniMMCore
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -189,6 +190,41 @@ def test_show_images_decides_whether_the_search_is_visible(
     result = run_software_autofocus(core, method, {**settings, "show_images": True})
     assert result.succeeded
     assert len(snapped) == result.n_images
+
+
+class _CountingCamera(SimpleCameraDevice):
+    """A Python camera whose every pixel is the number of frames snapped so far."""
+
+    _count = 0
+
+    def get_exposure(self) -> float:
+        return 1.0
+
+    def set_exposure(self, exposure: float) -> None: ...
+
+    def sensor_shape(self) -> tuple[int, int]:
+        return (4, 4)
+
+    def dtype(self) -> type[np.uint8]:
+        return np.uint8
+
+    def snap(self, buffer: np.ndarray) -> dict:
+        self._count += 1
+        buffer[:] = self._count
+        return {}
+
+
+@pytest.mark.parametrize("show_images", [False, True])
+def test_snap_with_a_python_camera(show_images: bool) -> None:
+    core = UniMMCore()
+    core.loadPyDevice("Camera", _CountingCamera())
+    core.initializeDevice("Camera")
+    core.setCameraDevice("Camera")
+    snapped: list[str] = []
+    core.events.imageSnapped.connect(snapped.append)
+
+    assert [int(_snap(core, show_images).max()) for _ in range(2)] == [1, 2]
+    assert snapped == (["Camera"] * 2 if show_images else [])
 
 
 def test_duo_passes_show_images_to_the_routine_it_runs(
