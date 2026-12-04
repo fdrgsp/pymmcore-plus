@@ -141,6 +141,10 @@ def discover_mm() -> Iterator[DiscoveredMM]:
     """Discover Micro-Manager installations with caching and dedup by path."""
     yielded: set[Path] = set()
 
+    # Evict uninstalled installations and unmounted volumes from the cache.
+    for stale in [p for p in _DISCOVERED_MMS if not p.is_dir()]:
+        del _DISCOVERED_MMS[stale]
+
     for candidate in _iter_mm_paths():
         key = candidate.path
         existing = _DISCOVERED_MMS.get(key)
@@ -206,7 +210,9 @@ def find_micromanager(return_first: bool = True) -> str | list[str] | None:
     """
     from ._logger import logger
 
+    found: list[str] = []
     for discovered_mm in discover_mm():
+        found.append(str(discovered_mm.path))
         if return_first:
             # If the path was explicitly provided via the MICROMANAGER_PATH
             # environment variable, prefer it even if it doesn't currently
@@ -254,7 +260,8 @@ def find_micromanager(return_first: bool = True) -> str | list[str] | None:
         )
         return None
 
-    return [str(d.path) for d in _DISCOVERED_MMS.values()]
+    # what this scan found, not everything the cache has ever seen
+    return found
 
 
 def _match_mm_pattern(pattern: str | re.Pattern[str]) -> Path | None:
