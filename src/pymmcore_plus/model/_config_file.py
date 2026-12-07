@@ -73,18 +73,11 @@ def yield_date(scope: Microscope) -> Iterable[str]:
 
 
 def iter_devices(scope: Microscope) -> Iterable[str]:
-    # An assigned com port is written first, so it exists by the time the device
-    # claiming it sets its pre-init "Port" property.  It may *also* be in
-    # scope.devices -- a model built from a core (or parsed from a config file)
-    # lists every loaded device, com ports included -- and writing it twice
-    # produces a file MMCore refuses to load: 'The specified device label "COM3"
-    # is already in use'.
-    seen: set[str] = set()
-    for d in (*scope.assigned_com_ports, *scope.devices):
-        if d.name not in seen:
-            seen.add(d.name)
-            cmd = PY_DEVICE if d.is_py_device else CFGCommand.Device
-            yield _serialize(cmd, d.name, d.library, d.adapter_name, py=d.is_py_device)
+    # com ports first, to exist by the time a device sets its "Port" property
+    # (an assigned port may also be in scope.devices: MMCore fails to load it twice)
+    for d in dict.fromkeys((*scope.assigned_com_ports, *scope.devices)):
+        cmd = PY_DEVICE if d.is_py_device else CFGCommand.Device
+        yield _serialize(cmd, d.name, d.library, d.adapter_name, py=d.is_py_device)
 
 
 # NOTE/TODO:
@@ -114,14 +107,9 @@ def iter_pre_init_props(scope: Microscope) -> Iterable[str]:
 
 
 def iter_com_port_props(scope: Microscope) -> Iterable[str]:
-    # A port that is also a loaded device already had these written above, from
-    # the instance carrying the values actually in use.  The available_devices
-    # instance reached here may only have adapter defaults, and this section
-    # comes later in the file, so re-writing it would overwrite them on load.
-    loaded = {d.name for d in scope.devices}
     for dev in scope.assigned_com_ports:
-        if dev.name in loaded:
-            continue
+        if dev in scope.devices:
+            continue  # already written, with the pre-init properties
         for p in dev.properties:
             if p.is_pre_init:
                 yield _serialize(CFGCommand.Property, p.device_name, p.name, p.value)

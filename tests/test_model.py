@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection, find_micromanager
 from pymmcore_plus._discovery import discover_mm
 from pymmcore_plus.metadata import summary_metadata
-from pymmcore_plus.model import CoreDevice, Device, Microscope
+from pymmcore_plus.model import AvailableDevice, CoreDevice, Device, Microscope
 
 
 def test_model_create() -> None:
@@ -365,42 +366,67 @@ def test_peripherals_of_identical_hubs() -> None:
     assert peripherals("Hub3") == list(core.getInstalledDevices("Hub1"))
 
 
-def test_assigned_com_port_written_once(tmp_path: Path) -> None:
-    """A com port that is *also* a loaded device must not be written twice.
+@pytest.fixture
+def model_with_port() -> Microscope:
+    """A model read from a file whose hub is declared before its com port.
 
-    A model built from a core (or parsed from a config file) lists every loaded
-    device, com ports included, while assigned_com_ports independently derives
-    the same port from available_devices.  Writing both produced a file that
-    MMCore refused to load with 'device label "COM3" is already in use'.
+    "DCam" plays the port, for a pre-init property other than its default.
     """
-    from pymmcore_plus.model import Property
+    port = AvailableDevice(
+        library="DemoCamera", adapter_name="DCam", device_type=DeviceType.Serial
+    )
+    port.name = "COM3"
+    model = Microscope()
+    model._available_devices = (port,)
+    model.load_config(
+        """
+        Property,Core,Initialize,0
+        Device,Hub,DemoCamera,DHub
+        Device,COM3,DemoCamera,DCam
+        Property,Hub,Port,COM3
+        Property,COM3,MaximumExposureMs,5000
+        Property,Core,Initialize,1
+        """
+    )
+    return model
 
-    port = Device(name="COM3", library="SerialManager", adapter_name="COM3")
-    port.device_type = DeviceType.Serial
-    port.properties = [
-        Property(device_name="COM3", name="BaudRate", value="115200", is_pre_init=True)
-    ]
-    hub = Device(name="Hub", library="SomeLib", adapter_name="SomeHub")
-    hub.properties = [
-        Property(device_name="Hub", name="Port", value="COM3", is_pre_init=True)
-    ]
 
-    # the available_devices instance carries adapter defaults, not the values in use
-    available = Device(name="COM3", library="SerialManager", adapter_name="COM3")
-    available.device_type = DeviceType.Serial
-    available.properties = [
-        Property(device_name="COM3", name="BaudRate", value="9600", is_pre_init=True)
-    ]
+def test_assigned_com_port_in_model(model_with_port: Microscope) -> None:
+    """The port of the model is the one in use, not the available one."""
+    hub, port = model_with_port.devices
+    assert list(model_with_port.assigned_com_ports.items()) == [(port, hub)]
 
-    scope = Microscope(devices=[port, hub])
-    scope._available_devices = (available,)  # type: ignore [assignment]
-    assert scope.assigned_com_ports
+    model_with_port.devices.remove(port)
+    (available,) = model_with_port.available_devices
+    assert list(model_with_port.assigned_com_ports.items()) == [(available, hub)]
 
-    dest = tmp_path / "with_com_port.cfg"
-    scope.save(dest)
-    lines = non_empty_lines(dest)
 
-    assert lines.count("Device,COM3,SerialManager,COM3") == 1
-    # ...and the value actually in use survives, rather than being overwritten by
-    # the default from the available_devices instance later in the file
-    assert [ln for ln in lines if "BaudRate" in ln] == ["Property,COM3,BaudRate,115200"]
+@pytest.mark.parametrize("initialize", [True, False])
+def test_save_assigned_com_port(
+    model_with_port: Microscope, tmp_path: Path, initialize: bool
+) -> None:
+    """It's saved once, or MMCore fails to load the file, and with its settings."""
+    core = CMMCorePlus()
+    if initialize:
+        hub = model_with_port.get_device("Hub")
+        # reading it from the core would drop the port, which DHub doesn't have
+        with patch.object(hub, "update_from_core"):
+            model_with_port.initialize(core)
+
+    dest = tmp_path / "com_port.cfg"
+    model_with_port.save(dest)
+    lines = dest.read_text().splitlines()
+    devices = [line for line in lines if line.startswith("Device,")]
+    assert devices == ["Device,COM3,DemoCamera,DCam", "Device,Hub,DemoCamera,DHub"]
+    (exposure,) = (line for line in lines if "MaximumExposureMs" in line)
+    assert float(exposure.split(",")[-1]) == 5000
+    assert "Property,Hub,Port,COM3" in lines
+
+
+def test_initialize_assigned_com_port(model_with_port: Microscope) -> None:
+    """It's initialized once, with its settings, before the device that uses it."""
+    core = CMMCorePlus()
+    with patch.object(core, "initializeDevice", wraps=core.initializeDevice) as mock:
+        model_with_port.initialize(core)
+    assert [call.args[0] for call in mock.call_args_list] == ["COM3", "Hub"]
+    assert float(core.getProperty("COM3", "MaximumExposureMs")) == 5000
