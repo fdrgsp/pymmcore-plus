@@ -40,7 +40,9 @@ repo that owns it rather than working around it here.
 
 ## pymmcore-gui branches
 
-pymmcore-gui has three branches: `cite` is the main one and the base of
-`cite-stitching` and `cite-unicore`. A general change (not specific to
-stitching or UniMMCore) goes on `cite`, is merged into the other two, and is
-pushed on all three, including a fork bump in `uv.lock`.
+pymmcore-gui has four branches: `cite` is the main one and the base of
+`cite-stitching` and `cite-unicore`, and `cite-unicore-stitching` combines
+those two. A general change (not specific to stitching or UniMMCore) goes on
+`cite`, is merged into the other three, and is pushed on all four, including a
+fork bump in `uv.lock`. A stitching or UniMMCore change is also merged from its
+branch into `cite-unicore-stitching`.
